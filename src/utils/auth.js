@@ -4,7 +4,9 @@ import fs from 'fs-extra';
 import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
+import chalk from 'chalk';
 import { describeApiError, readScopes } from './response.js';
+import { HOST_SETTINGS, PROJECT_FORBIDDEN_KEYS, assertAllowedUrl } from './hosts.js';
 
 /**
  * Resolved on use rather than at import time, so the CLI always follows the
@@ -16,21 +18,30 @@ function getConfigPath() {
     return path.join(os.homedir(), '.sitepackconfig');
 }
 
-async function getConfig() {
+/** Project config files already warned about, so a command warns only once. */
+const warnedProjectConfigs = new Set();
+
+/**
+ * Reads the nearest sitepack.config.json files (current directory upwards).
+ *
+ * A project config comes with the theme or app repository, so whoever wrote
+ * that repository controls it. It may hold harmless settings, but never a host
+ * or a credential: those are dropped with a visible warning (audit T5).
+ *
+ * @returns {Promise<object>}
+ */
+async function readProjectConfig() {
     let currentDir = process.cwd();
     let config = {};
 
-    // 1. Check current and parent directories for sitepack.config.json
     while (true) {
         const configPath = path.join(currentDir, 'sitepack.config.json');
         if (await fs.pathExists(configPath)) {
             try {
                 const localConfig = await fs.readJson(configPath);
-                config = { ...localConfig, ...config };
-                // If we found a base_url or access_token, we can stop or keep going?
-                // For now, let's keep the "closest wins" but also allow merging from parents if properties are missing
-                if (config.base_url || config.access_token) {
-                    break;
+                if (localConfig && typeof localConfig === 'object' && !Array.isArray(localConfig)) {
+                    // The closest file wins, parents only fill in missing keys.
+                    config = { ...withoutForbiddenKeys(localConfig, configPath), ...config };
                 }
             } catch (err) {
                 // If it's invalid JSON, keep looking up
@@ -43,37 +54,170 @@ async function getConfig() {
         currentDir = parentDir;
     }
 
-    // 2. Check ~/.sitepackconfig and merge it (global config)
+    return config;
+}
+
+function withoutForbiddenKeys(localConfig, configPath) {
+    const ignored = PROJECT_FORBIDDEN_KEYS.filter((key) => key in localConfig);
+    if (ignored.length === 0) {
+        return localConfig;
+    }
+
+    if (!warnedProjectConfigs.has(configPath)) {
+        warnedProjectConfigs.add(configPath);
+        const envNames = Object.values(HOST_SETTINGS).map((setting) => setting.env).join(', ');
+        console.warn(chalk.yellow(
+            `Warning: ignoring ${ignored.join(', ')} in ${configPath}. `
+            + `SitePack hosts and tokens are only read from ~/.sitepackconfig or environment variables (${envNames}), `
+            + 'so a project you cloned cannot send your SitePack token elsewhere.'
+        ));
+    }
+
+    return Object.fromEntries(Object.entries(localConfig).filter(([key]) => !ignored.includes(key)));
+}
+
+async function readGlobalConfig() {
     if (await fs.pathExists(getConfigPath())) {
         try {
             const globalConfig = await fs.readJson(getConfigPath());
-            config = { ...globalConfig, ...config };
+            if (globalConfig && typeof globalConfig === 'object' && !Array.isArray(globalConfig)) {
+                return globalConfig;
+            }
         } catch (err) {
             // Ignore broken global config
         }
     }
+    return {};
+}
 
-    return config;
+async function getConfig() {
+    const projectConfig = await readProjectConfig();
+    const globalConfig = await readGlobalConfig();
+
+    // Hosts and credentials only come from the global config: the project
+    // config has those keys stripped.
+    return { ...globalConfig, ...projectConfig };
+}
+
+/**
+ * Resolves a host setting: environment variable first, then the global
+ * ~/.sitepackconfig, then the production default. Whatever is configured has
+ * to be an allowed SitePack host, otherwise this throws.
+ *
+ * @param {keyof typeof HOST_SETTINGS} key
+ * @returns {Promise<string>}
+ */
+async function resolveHost(key) {
+    const setting = HOST_SETTINGS[key];
+
+    const fromEnv = process.env[setting.env];
+    if (fromEnv) {
+        return assertAllowedUrl(key, fromEnv, `$${setting.env}`);
+    }
+
+    const globalConfig = await readGlobalConfig();
+    const fromGlobal = globalConfig[key] || (key === 'base_url' ? globalConfig.baseUrl : undefined);
+    if (fromGlobal) {
+        return assertAllowedUrl(key, fromGlobal, getConfigPath());
+    }
+
+    return setting.default;
 }
 
 export async function getBaseUrl() {
-    const config = await getConfig();
-    return config.base_url || config.baseUrl || 'https://admin.sitepack.eu';
+    // Read the project config as well, so a host it tries to set gets a warning.
+    await readProjectConfig();
+    return resolveHost('base_url');
 }
 
 export async function getThemeCdnUrl() {
-    const config = await getConfig();
-    return config.theme_cdn_url || 'https://sync.sitepack.dev/themes';
+    await readProjectConfig();
+    return resolveHost('theme_cdn_url');
 }
 
 export async function getAppCdnUrl() {
-    const config = await getConfig();
-    return config.app_cdn_url || 'https://sync.sitepack.dev/apps';
+    await readProjectConfig();
+    return resolveHost('app_cdn_url');
 }
 
 export async function getCdnUrl() {
-    const config = await getConfig();
-    return config.cdn_url || 'https://cdn.sitepack.dev';
+    await readProjectConfig();
+    return resolveHost('cdn_url');
+}
+
+/**
+ * The partner portal lives on admin.sitepack.eu while the API default is
+ * api.sitepack.eu. A local core serves both from one host.
+ *
+ * @returns {Promise<string>}
+ */
+export async function getPortalUrl() {
+    const baseUrl = await getBaseUrl();
+    const hostname = new URL(baseUrl).hostname;
+    return HOST_SETTINGS.base_url.hosts.includes(hostname) ? 'https://admin.sitepack.eu' : baseUrl;
+}
+
+/**
+ * The origins the access token may be sent to: the API and the sync hosts.
+ *
+ * @returns {Promise<Set<string>>}
+ */
+async function getTokenOrigins() {
+    const urls = await Promise.all([
+        resolveHost('base_url'),
+        resolveHost('theme_cdn_url'),
+        resolveHost('app_cdn_url'),
+    ]);
+    return new Set(urls.map((url) => new URL(url).origin));
+}
+
+/**
+ * Throws unless the request goes to an origin the token may be sent to.
+ *
+ * @param {import('axios').AxiosRequestConfig} axiosConfig
+ * @param {Set<string>} origins
+ */
+function assertTokenOrigin(axiosConfig, origins) {
+    let origin = null;
+    try {
+        origin = new URL(axiosConfig.url, axiosConfig.baseURL).origin;
+    } catch {
+        // A relative URL without a base has no origin to trust.
+    }
+
+    if (!origin || !origins.has(origin)) {
+        throw new Error(`Refusing to send your SitePack token to ${origin || axiosConfig.url}: not a configured SitePack host.`);
+    }
+}
+
+const TOKEN_HEADERS = ['authorization', 'x-sitepack-access-token'];
+
+/**
+ * axios beforeRedirect hook that drops the token headers when a response
+ * redirects to another origin. follow-redirects only strips Authorization and
+ * Cookie on a cross-host redirect, not our own X-SitePack-Access-Token.
+ *
+ * @param {Set<string>} origins - the origins the token may go to
+ * @returns {(options: object) => void}
+ */
+export function stripTokenOnForeignRedirect(origins) {
+    return (options) => {
+        let origin = null;
+        try {
+            const port = options.port ? `:${options.port}` : '';
+            origin = new URL(`${options.protocol}//${options.hostname || options.host}${port}`).origin;
+        } catch {
+            // An unparsable target counts as foreign.
+        }
+
+        if (origin && origins.has(origin)) {
+            return;
+        }
+
+        options.headers = Object.fromEntries(
+            Object.entries(options.headers || {}).filter(([name]) => !TOKEN_HEADERS.includes(name.toLowerCase()))
+        );
+    };
 }
 
 export async function saveToken(tokenData) {
@@ -112,7 +256,8 @@ export async function saveSelectedPartner(partnerUuid) {
 }
 
 export async function getToken() {
-    const config = await getConfig();
+    // The token only ever comes from the global config.
+    const config = await readGlobalConfig();
     if (config && config.access_token) {
         return config;
     }
@@ -189,13 +334,22 @@ export async function callApi(configOrFactory) {
         throw new Error('Not logged in. Run "sitepack login" first.');
     }
 
+    const origins = await getTokenOrigins();
+
+    // Check the destination before anything, a refresh included, is sent.
+    if (typeof configOrFactory !== 'function') {
+        assertTokenOrigin(configOrFactory, origins);
+    }
+
     if (token.refresh_token && isAboutToExpire(token)) {
         token = (await refreshAccessToken(token.access_token)) || token;
     }
 
     const buildConfig = (t) => {
         const axiosConfig = typeof configOrFactory === 'function' ? configOrFactory() : configOrFactory;
+        assertTokenOrigin(axiosConfig, origins);
         axiosConfig.headers = axiosConfig.headers || {};
+        axiosConfig.beforeRedirect = stripTokenOnForeignRedirect(origins);
 
         if (axiosConfig.headers['Authorization'] && !axiosConfig.headers['X-SitePack-Access-Token']) {
             axiosConfig.headers['Authorization'] = `Bearer ${t.access_token}`;
@@ -300,7 +454,7 @@ export async function refreshToken() {
             grant_type: 'refresh_token',
             client_id: token.client_id,
             refresh_token: token.refresh_token
-        });
+        }, { maxRedirects: 0 });
 
         if (response.data.access_token) {
             const refreshedScopes = readScopes(response.data);
@@ -358,7 +512,7 @@ export async function logout() {
         try {
             await axios.post(`${baseUrl}/api/authentication/oauth/revoke`, {
                 token: token.access_token
-            });
+            }, { maxRedirects: 0 });
         } catch (error) {
             // Log it or ignore if the token is already invalid? 
             // Usually we proceed to delete local token anyway
@@ -384,8 +538,16 @@ export async function logout() {
     }
 }
 
+function isWebUrl(value) {
+    try {
+        return ['https:', 'http:'].includes(new URL(String(value)).protocol);
+    } catch {
+        return false;
+    }
+}
+
 export async function performLogin(apiUrl) {
-    const baseUrl = apiUrl || await getBaseUrl();
+    const baseUrl = apiUrl ? assertAllowedUrl('base_url', apiUrl, 'the login call') : await getBaseUrl();
     const clientId = `sitepack-cli-${crypto.randomUUID()}`;
     try {
         // 1. Request a Device Code from the SitePack API
@@ -400,8 +562,10 @@ export async function performLogin(apiUrl) {
         console.log(`\nPlease open this URL to log in: ${verification_uri}`);
         console.log(`Enter this code: ${user_code}\n`);
 
-        // 2. Automatically open the browser
-        await open(verification_uri);
+        // 2. Automatically open the browser, but only for a web page
+        if (isWebUrl(verification_uri)) {
+            await open(verification_uri);
+        }
 
         // 3. Polling: the CLI keeps asking the API if the user has approved the request
         return new Promise((resolve, reject) => {

@@ -164,8 +164,9 @@ describe('sitepack logout', () => {
         await run();
 
         expect(axios.post).toHaveBeenCalledWith(
-            'https://admin.sitepack.eu/api/authentication/oauth/revoke',
+            'https://api.sitepack.eu/api/authentication/oauth/revoke',
             { token: 'access-1' },
+            { maxRedirects: 0 },
         );
         expect(await getToken()).toBeNull();
     });

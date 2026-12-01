@@ -1,11 +1,11 @@
 import chalk from 'chalk';
 import open from 'open';
-import { getBaseUrl } from '../utils/auth.js';
+import { getPortalUrl } from '../utils/auth.js';
 
 export default async function partnerCreateCommand() {
     try {
-        const baseUrl = await getBaseUrl();
-        const registerUrl = `${baseUrl}/partners/register`;
+        const portalUrl = await getPortalUrl();
+        const registerUrl = `${portalUrl}/partners/register`;
         
         console.log(`\nOpening your browser to create a new organization: ${registerUrl}`);
         await open(registerUrl);

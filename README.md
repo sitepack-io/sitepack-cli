@@ -65,6 +65,24 @@ To log out and disconnect your account, run:
 sitepack logout
 ```
 
+### Hosts and your token
+
+The CLI stores your token in `~/.sitepackconfig` (readable by you only) and only sends it to the SitePack API (`https://api.sitepack.eu`) and the sync host (`https://sync.sitepack.dev`).
+
+A `sitepack.config.json` inside a theme or app directory can never change those hosts or provide a token: the CLI ignores such keys and prints a warning. Hosts can only be changed in `~/.sitepackconfig` or with these environment variables, and must be official SitePack hosts:
+
+| Variable | Default |
+| --- | --- |
+| `SITEPACK_API_URL` | `https://api.sitepack.eu` |
+| `SITEPACK_THEME_CDN_URL` | `https://sync.sitepack.dev/themes` |
+| `SITEPACK_APP_CDN_URL` | `https://sync.sitepack.dev/apps` |
+
+For a local development stack, also set `SITEPACK_ALLOW_LOCAL_HOSTS=1`. Only `localhost`, `127.0.0.1`, `[::1]`, `*.localhost` and `*.test` are accepted then:
+
+```bash
+SITEPACK_ALLOW_LOCAL_HOSTS=1 SITEPACK_API_URL=http://127.0.0.1:8199 sitepack login
+```
+
 <p>&nbsp;</p>
 
 ## Organizations
