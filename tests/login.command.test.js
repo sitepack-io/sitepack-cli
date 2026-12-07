@@ -129,6 +129,22 @@ describe('sitepack login', () => {
         expect(await getToken()).toBeNull();
         expect(output.join('\n')).toContain('The user denied the request.');
     });
+
+    it('logs in without listing scopes when the server grants none', async () => {
+        axios.post
+            .mockResolvedValueOnce(deviceCodeResponse)
+            .mockResolvedValueOnce({ data: { access_token: 'access-1' } });
+        axios.mockResolvedValue({ data: { status: 'success', partners: [PARTNER] } });
+        inquirer.prompt.mockResolvedValue({ partnerUuid: PARTNER.uuid });
+
+        const login = run(loginCommand, 'login');
+        await pollingStarted();
+        poll(axios.post);
+        await login;
+
+        expect(output.join('\n')).toContain('Logged in successfully!');
+        expect(output.join('\n')).not.toContain('Your scopes');
+    });
 });
 
 describe('sitepack logout', () => {
@@ -179,5 +195,23 @@ describe('sitepack logout', () => {
 
         expect(axios.post).not.toHaveBeenCalled();
         expect((await getToken()).access_token).toBe('access-1');
+    });
+
+    it('says so when nobody is logged in', async () => {
+        await run();
+
+        expect(inquirer.prompt).not.toHaveBeenCalled();
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('You are not currently logged in.'));
+    });
+
+    it('reports a logout that fails', async () => {
+        await saveToken({ access_token: 'access-1' });
+        axios.post.mockResolvedValue({ data: {} });
+        vi.spyOn(fsExtra, 'remove').mockRejectedValue(new Error('disk full'));
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+        await run();
+
+        expect(error).toHaveBeenCalledWith(expect.stringContaining('Logout failed: disk full'));
     });
 });

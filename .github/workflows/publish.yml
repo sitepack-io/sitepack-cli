@@ -94,7 +94,7 @@ jobs:
 
       - name: Run tests
         if: steps.bump.outputs.bump != 'none'
-        run: yarn test
+        run: yarn test --coverage
 
       - name: Bump the version in package.json and package-lock.json
         if: steps.bump.outputs.bump != 'none'

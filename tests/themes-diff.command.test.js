@@ -204,4 +204,154 @@ describe('sitepack themes:diff', () => {
         expect(process.exitCode).toBe(1);
         expect(callApi).not.toHaveBeenCalled();
     });
+
+    it('compares the current directory by default', async () => {
+        writeTheme(root, 'atelier', 'uuid-a');
+        serve({ 'uuid-a': { published: null } });
+        vi.spyOn(process, 'cwd').mockReturnValue(root);
+        const program = new Command();
+        program.exitOverride();
+        themesDiffCommand(program);
+
+        await program.parseAsync(['node', 'sitepack', 'themes:diff', '--json']);
+
+        expect(JSON.parse(output.join('\n')).path).toBe(root);
+    });
+
+    it('stops when the folder holds no themes', async () => {
+        fs.mkdirSync(path.join(root, 'not-a-theme'));
+
+        await run();
+
+        expect(process.exitCode).toBe(1);
+        expect(output.join('\n')).toContain('no theme directories');
+        expect(callApi).not.toHaveBeenCalled();
+    });
+
+    it('reports a theme.json that is not valid JSON', async () => {
+        const dir = writeTheme(root, 'broken', 'uuid-b');
+        write(dir, 'theme.json', '{ "uuid": broken }');
+
+        const [theme] = (await json()).themes;
+
+        expect(theme.status).toBe('error');
+        expect(theme.message).toContain('theme.json is not valid JSON');
+        expect(process.exitCode).toBe(1);
+    });
+
+    it('copes with a manifest that lists no files', async () => {
+        const dir = writeTheme(root, 'atelier', 'uuid-a');
+        write(dir, 'theme.json', JSON.stringify({ uuid: 'uuid-a' }));
+        serve({ 'uuid-a': { published: { version: 1, source: 'manifest' } } });
+
+        const [theme] = (await json()).themes;
+
+        expect(theme.name).toBeNull();
+        expect(theme.status).toBe('changed');
+        expect(theme.added).toEqual(['templates/page.twig', 'theme.json']);
+        expect(theme.publishedAt).toBeNull();
+    });
+
+    it('takes the release date from the theme when the version has none', async () => {
+        writeTheme(root, 'atelier', 'uuid-a');
+        callApi.mockResolvedValue({ data: { published: { version: 2, files: {} }, theme: { last_release: '2026-12-01' } } });
+
+        const [theme] = (await json()).themes;
+
+        expect(theme.publishedAt).toBe('2026-12-01');
+    });
+
+    it('prints every status in the overview', async () => {
+        const local = {
+            'templates/page.twig': sha('page'),
+            'theme.json': sha(JSON.stringify({ uuid: 'uuid-s', name: 'synced' })),
+        };
+        writeTheme(root, 'synced', 'uuid-s');
+        writeTheme(root, 'pruned', 'uuid-p');
+        writeTheme(root, 'staged', 'uuid-t');
+        writeTheme(root, 'draft', '');
+        writeTheme(root, 'other', 'uuid-o');
+        writeTheme(root, 'old', 'uuid-x');
+        writeTheme(root, 'broken', 'uuid-b');
+        serve({
+            'uuid-s': { published: { version: 5, source: 'manifest', files: local } },
+            'uuid-p': {
+                published: {
+                    version: 2,
+                    source: 'manifest',
+                    files: {
+                        'templates/page.twig': sha('page'),
+                        'theme.json': sha(JSON.stringify({ uuid: 'uuid-p', name: 'pruned' })),
+                        'templates/gone.twig': sha('gone'),
+                    },
+                },
+            },
+            'uuid-t': { published: null, staged: { files: { 'templates/page.twig': sha('page'), 'theme.json': sha(JSON.stringify({ uuid: 'uuid-t', name: 'staged' })) } } },
+            'uuid-o': httpError(403, 'Forbidden'),
+            'uuid-x': httpError(422, "File 'manifest' is not allowed at the theme root"),
+            'uuid-b': httpError(500, 'Internal server error'),
+        });
+
+        await run();
+
+        const text = output.join('\n');
+        expect(text).toContain('✔ in sync');
+        expect(text).toContain('  v5  ');
+        expect(text).toContain('● 1 removed');
+        expect(text).not.toContain('removed*');
+        expect(text).toContain('○ never published');
+        expect(text).toContain('staging ✔');
+        expect(text).toContain('no uuid in theme.json');
+        expect(text).toContain('not a theme of the selected organisation');
+        expect(text).toContain('SitePack does not support themes:diff yet');
+        expect(text).toContain('✖ Internal server error');
+        expect(text).toContain('2 of 7 theme(s) differ from what is published.');
+        expect(text).toContain('Add --files to see which files changed.');
+        expect(text).not.toContain('an SVG can show as changed');
+        expect(process.exitCode).toBe(1);
+    });
+
+    it('lists removed files with --files', async () => {
+        writeTheme(root, 'atelier', 'uuid-a');
+        serve({
+            'uuid-a': {
+                published: {
+                    version: 2,
+                    source: 'manifest',
+                    files: {
+                        'templates/page.twig': sha('page'),
+                        'theme.json': sha(JSON.stringify({ uuid: 'uuid-a', name: 'atelier' })),
+                        'templates/gone.twig': sha('gone'),
+                    },
+                },
+            },
+        });
+
+        await run(['--files']);
+
+        const text = output.join('\n');
+        expect(text).toContain('- templates/gone.twig');
+        expect(text).not.toContain('Add --files');
+    });
+
+    it('says so when every theme matches', async () => {
+        writeTheme(root, 'atelier', 'uuid-a');
+        serve({
+            'uuid-a': {
+                published: {
+                    version: 4,
+                    source: 'manifest',
+                    files: {
+                        'templates/page.twig': sha('page'),
+                        'theme.json': sha(JSON.stringify({ uuid: 'uuid-a', name: 'atelier' })),
+                    },
+                },
+            },
+        });
+
+        await run(['--exit-code']);
+
+        expect(output.join('\n')).toContain('Every registered theme matches what is published.');
+        expect(process.exitCode).toBeUndefined();
+    });
 });

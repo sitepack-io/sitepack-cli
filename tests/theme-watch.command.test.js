@@ -26,12 +26,20 @@ vi.mock('../src/utils/sites.js', () => ({
     selectSite: vi.fn(),
 }));
 vi.mock('../src/utils/notify.js', () => ({ notifyFailure: vi.fn() }));
+// Pass-through wrapper so a single test can skip the partner prompt.
+vi.mock('../src/utils/partners.js', async (importOriginal) => {
+    const original = await importOriginal();
+    return { ...original, ensurePartnerSelected: vi.fn(original.ensurePartnerSelected) };
+});
 
 const axios = (await import('axios')).default;
 const chokidarModule = await import('chokidar');
 const chokidar = chokidarModule.default;
 const watcherMock = chokidarModule.__watcher;
 const { notifyFailure } = await import('../src/utils/notify.js');
+const { ensurePartnerSelected } = await import('../src/utils/partners.js');
+const { getSites, selectSite } = await import('../src/utils/sites.js');
+const oraSpinner = (await import('ora')).__spinner;
 
 let tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'sitepack-home-'));
 
@@ -47,6 +55,8 @@ process.setMaxListeners(0);
 
 describe('sitepack theme:watch', () => {
     let themeDir;
+    let sigintListeners;
+    let queueTick;
 
     const runWatch = async (args = []) => {
         const program = new Command();
@@ -89,6 +99,18 @@ describe('sitepack theme:watch', () => {
         vi.spyOn(os, 'homedir').mockReturnValue(tempHome);
         vi.spyOn(process, 'cwd').mockReturnValue(themeDir);
         vi.spyOn(console, 'log').mockImplementation(() => {});
+        // Hold on to the queue processor instead of leaving a real interval running.
+        queueTick = undefined;
+        vi.spyOn(globalThis, 'setInterval').mockImplementation((callback) => {
+            queueTick = callback;
+            return 0;
+        });
+        sigintListeners = process.listeners('SIGINT');
+        oraSpinner.succeed.mockClear();
+        oraSpinner.fail.mockClear();
+        getSites.mockReset();
+        getSites.mockResolvedValue([]);
+        selectSite.mockReset();
 
         axios.mockReset();
         axios.mockResolvedValue({ data: { status: 'ok' } });
@@ -105,6 +127,9 @@ describe('sitepack theme:watch', () => {
     });
 
     afterEach(() => {
+        process.listeners('SIGINT')
+            .filter((listener) => !sigintListeners.includes(listener))
+            .forEach((listener) => process.removeListener('SIGINT', listener));
         fsExtra.removeSync(tempHome);
         fsExtra.removeSync(themeDir);
     });
@@ -266,7 +291,7 @@ describe('sitepack theme:watch', () => {
 
         await runWatch();
 
-        // The failed file did not take the rest of the sync — or the watcher — with it.
+        // The failed file did not take the rest of the sync, or the watcher, with it.
         expect(syncedUrls()).toContain(`https://sync.sitepack.dev/themes/${THEME_UUID}/snippets/footer.twig`);
         expect(chokidar.watch).toHaveBeenCalled();
     });
@@ -353,5 +378,364 @@ describe('sitepack theme:watch', () => {
         await runWatch();
 
         expect(axios).not.toHaveBeenCalled();
+    });
+    it('refuses to run when theme.json is not valid json', async () => {
+        fs.writeFileSync(path.join(themeDir, 'theme.json'), '{ "uuid": broken }');
+
+        await runWatch();
+
+        expect(logged('Error reading theme.json')).toBe(true);
+        expect(axios).not.toHaveBeenCalled();
+    });
+
+    it('refuses to run when theme.json has no uuid', async () => {
+        fsExtra.writeJsonSync(path.join(themeDir, 'theme.json'), { name: 'No uuid here' });
+
+        await runWatch();
+
+        expect(logged('missing a "uuid"')).toBe(true);
+        expect(axios).not.toHaveBeenCalled();
+    });
+
+    it('refuses to run when no partner organization is selected', async () => {
+        await saveSelectedPartner(null);
+        ensurePartnerSelected.mockResolvedValueOnce(undefined);
+
+        await runWatch();
+
+        expect(logged('No partner organization selected')).toBe(true);
+        expect(axios).not.toHaveBeenCalled();
+    });
+
+    it('names the theme by its uuid when theme.json has no name', async () => {
+        fsExtra.writeJsonSync(path.join(themeDir, 'theme.json'), { uuid: THEME_UUID });
+
+        await runWatch();
+
+        expect(logged(`Watching theme: ${THEME_UUID} (${THEME_UUID})`)).toBe(true);
+    });
+
+    it('previews the theme on the site the developer picks', async () => {
+        getSites.mockResolvedValue([
+            { uuid: 'site-1', name: 'Shop', domain: 'shop.example.com' },
+            { uuid: 'site-2', name: 'Blog', domain: 'blog.example.com' },
+        ]);
+        selectSite.mockResolvedValue('site-2');
+
+        await runWatch();
+
+        const [config] = axios.mock.calls.find(([c]) => c.url.endsWith('/api/console/themes/watch-site'));
+        expect(config.method).toBe('post');
+        expect(config.data).toEqual({ theme_uuid: THEME_UUID, site_uuid: 'site-2' });
+        expect(config.headers['X-SitePack-Partner']).toBe(PARTNER_UUID);
+        expect(logged('Previewing on: Blog (blog.example.com)')).toBe(true);
+    });
+
+    it('keeps watching when the preview site cannot be set', async () => {
+        getSites.mockResolvedValue([{ uuid: 'site-1', name: 'Shop', domain: 'shop.example.com' }]);
+        selectSite.mockResolvedValue('site-1');
+        axios.mockImplementation(async (config) => {
+            if (config.url.endsWith('/watch-site')) {
+                return Promise.reject({ response: { status: 404, data: { error: 'Site not found' } } });
+            }
+            return { data: { status: 'ok' } };
+        });
+
+        await runWatch();
+
+        expect(logged('Failed to set preview site', 'Site not found')).toBe(true);
+        expect(chokidar.watch).toHaveBeenCalled();
+    });
+
+    it('honours .sitepackignore', async () => {
+        fs.writeFileSync(path.join(themeDir, '.sitepackignore'), 'templates/secret.twig\n');
+        fs.writeFileSync(path.join(themeDir, 'templates', 'secret.twig'), 'secret');
+
+        await runWatch();
+
+        expect(syncedUrls().some((url) => url.includes('secret.twig'))).toBe(false);
+        expect(syncedUrls().some((url) => url.includes('.sitepackignore'))).toBe(false);
+
+        // A later change to the ignored file is not synced either.
+        axios.mockClear();
+        watcherHandler('add')(path.join(themeDir, 'templates', 'secret.twig'));
+        vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1000);
+        await queueTick();
+        expect(axios).not.toHaveBeenCalled();
+    });
+
+    it('lets chokidar skip ignored paths but keep the theme root', async () => {
+        fs.writeFileSync(path.join(themeDir, '.sitepackignore'), 'templates/secret.twig\n');
+
+        await runWatch();
+
+        const { ignored } = chokidar.watch.mock.calls[0][1];
+        expect(ignored('')).toBe(false);
+        expect(ignored('.')).toBe(false);
+        expect(ignored(path.join(themeDir, '.sitepackignore'))).toBe(true);
+        expect(ignored(path.join(themeDir, 'node_modules'))).toBe(true);
+        expect(ignored(path.join(themeDir, 'templates', 'secret.twig'))).toBe(true);
+        expect(ignored(path.join(themeDir, 'README.md'))).toBe(false);
+    });
+
+    it('skips files with a type the server does not accept', async () => {
+        fs.writeFileSync(path.join(themeDir, 'templates', 'notes.txt'), 'notes');
+
+        await runWatch();
+
+        expect(logged('! Skipping templates/notes.txt', '.txt is not supported')).toBe(true);
+        expect(syncedUrls().some((url) => url.includes('notes.txt'))).toBe(false);
+    });
+
+    it('does not sync a json file with a syntax error', async () => {
+        fsExtra.ensureDirSync(path.join(themeDir, 'translations'));
+        fs.writeFileSync(path.join(themeDir, 'translations', 'en.json'), '{ "hello": broken }');
+
+        await runWatch();
+
+        expect(logged('✗ Syntax error in translations/en.json')).toBe(true);
+        expect(syncedUrls().some((url) => url.includes('en.json'))).toBe(false);
+    });
+
+    it('shows the server feedback and warnings for a synced file', async () => {
+        axios.mockImplementation(async (config) => {
+            if (config.url.endsWith('templates/index.twig')) {
+                return { data: { message: 'Compiled', warnings: ['Use a label for this input'] } };
+            }
+            return { data: { status: 'ok' } };
+        });
+
+        await runWatch();
+
+        expect(logged('✓ Synced: templates/index.twig (Compiled)')).toBe(true);
+        expect(logged('! templates/index.twig: Use a label for this input')).toBe(true);
+        expect(logged('✓ Synced: theme.json')).toBe(true);
+        expect(logged('✓ Synced: theme.json (')).toBe(false);
+    });
+
+    it('prints the server responses in debug mode', async () => {
+        axios.mockResolvedValue({ data: { status: 'ok', detail: 'debug-marker' } });
+
+        await runWatch(['--debug']);
+
+        expect(logged('[DEBUG] Initial sync response:')).toBe(true);
+        expect(logged('[DEBUG] Response for templates/index.twig:')).toBe(true);
+        expect(logged('debug-marker')).toBe(true);
+    });
+
+    it('prints the upload error response in debug mode', async () => {
+        axios.mockImplementation(async (config) => {
+            if (config.url.endsWith('templates/index.twig')) {
+                return Promise.reject({ response: { status: 500, data: { error: 'Template crashed' } } });
+            }
+            return { data: { status: 'ok' } };
+        });
+
+        await runWatch(['--debug']);
+
+        expect(logged('[DEBUG] Error response for templates/index.twig:')).toBe(true);
+        expect(logged('Template crashed')).toBe(true);
+    });
+
+    it('has no upload error response to print when the request never reached the server', async () => {
+        axios.mockImplementation(async (config) => {
+            if (config.url.endsWith('templates/index.twig')) {
+                return Promise.reject(new Error('socket hang up'));
+            }
+            return { data: { status: 'ok' } };
+        });
+
+        await runWatch(['--debug']);
+
+        expect(logged('✗ Failed to sync templates/index.twig', 'socket hang up')).toBe(true);
+        expect(logged('[DEBUG] Error response for templates/index.twig')).toBe(false);
+    });
+
+    it('explains a delete in debug mode', async () => {
+        await runWatch(['--debug']);
+        axios.mockClear();
+
+        let attempts = 0;
+        axios.mockImplementation(async () => {
+            attempts += 1;
+            if (attempts === 1) {
+                return Promise.reject({ response: { status: 408 } });
+            }
+            return { data: { status: 'ok' } };
+        });
+
+        watcherHandler('unlink')(path.join(themeDir, 'templates', 'index.twig'));
+        await waitFor(() => logged('✓ Deleted: templates/index.twig'));
+
+        expect(logged('[DEBUG] Retrying delete of templates/index.twig', 'HTTP 408')).toBe(true);
+        expect(logged('[DEBUG] Response for deleting templates/index.twig:')).toBe(true);
+    });
+
+    it('prints the delete error response in debug mode', async () => {
+        await runWatch(['--debug']);
+        axios.mockReset();
+        axios.mockRejectedValue({ response: { status: 500, data: { error: 'Delete crashed' } } });
+
+        watcherHandler('unlink')(path.join(themeDir, 'templates', 'index.twig'));
+        await waitFor(() => logged('✗ Failed to delete templates/index.twig'));
+
+        expect(logged('[DEBUG] Error response for deleting templates/index.twig:')).toBe(true);
+        expect(logged('Delete crashed')).toBe(true);
+    });
+
+    it('has no delete error response to print when the request never reached the server', async () => {
+        await runWatch(['--debug']);
+        axios.mockReset();
+        axios.mockRejectedValue(new Error('socket hang up'));
+
+        watcherHandler('unlink')(path.join(themeDir, 'templates', 'index.twig'));
+        await waitFor(() => logged('✗ Failed to delete templates/index.twig'));
+
+        expect(logged('[DEBUG] Error response for deleting')).toBe(false);
+    });
+
+    it('deletes theme.json from the server but never ignored files', async () => {
+        await runWatch();
+        axios.mockClear();
+
+        watcherHandler('unlink')(path.join(themeDir, 'node_modules', 'pkg', 'index.js'));
+        watcherHandler('unlink')(path.join(themeDir, 'theme.json'));
+        await waitFor(() => logged('✓ Deleted: theme.json'));
+
+        expect(syncedUrls()).toEqual([`https://sync.sitepack.dev/themes/${THEME_UUID}/theme.json`]);
+    });
+
+    describe('when the initial sync fails', () => {
+        const failFresh = (error) => {
+            axios.mockImplementation(async (config) => {
+                if (config.headers?.['X-Fresh']) {
+                    return Promise.reject(error);
+                }
+                return { data: { status: 'ok' } };
+            });
+        };
+
+        it('shows the server message and keeps watching', async () => {
+            failFresh({ message: 'Request failed', response: { status: 500, data: { message: 'Theme is locked' } } });
+
+            await runWatch();
+
+            expect(oraSpinner.fail).toHaveBeenCalledWith(expect.stringContaining('Initial sync failed: Theme is locked'));
+            expect(logged('[DEBUG] Initial sync error response:')).toBe(false);
+            expect(chokidar.watch).toHaveBeenCalled();
+        });
+
+        it('falls back to the server error field and prints it in debug mode', async () => {
+            failFresh({ message: 'Request failed', response: { status: 500, data: { error: 'Theme not found' } } });
+
+            await runWatch(['--debug']);
+
+            expect(oraSpinner.fail).toHaveBeenCalledWith(expect.stringContaining('Initial sync failed: Theme not found'));
+            expect(logged('[DEBUG] Initial sync error response:')).toBe(true);
+        });
+
+        it('shows a plain text server response as is', async () => {
+            failFresh({ message: 'Request failed', response: { status: 500, data: 'Maintenance' } });
+
+            await runWatch();
+
+            expect(oraSpinner.fail).toHaveBeenCalledWith(expect.stringContaining('Initial sync failed: Maintenance'));
+        });
+
+        it('falls back to the error message when the server says nothing useful', async () => {
+            failFresh({ message: 'Request failed with status code 500', response: { status: 500, data: { status: 'error' } } });
+
+            await runWatch();
+
+            expect(oraSpinner.fail).toHaveBeenCalledWith(expect.stringContaining('Initial sync failed: Request failed with status code 500'));
+        });
+
+        it('falls back to the error message when the server was never reached', async () => {
+            failFresh(new Error('getaddrinfo ENOTFOUND'));
+
+            await runWatch(['--debug']);
+
+            expect(oraSpinner.fail).toHaveBeenCalledWith(expect.stringContaining('Initial sync failed: getaddrinfo ENOTFOUND'));
+            expect(logged('[DEBUG] Initial sync error response:')).toBe(false);
+        });
+    });
+
+    describe('the change queue', () => {
+        const indexTwig = () => path.join(themeDir, 'templates', 'index.twig');
+
+        it('syncs an added or changed file once it has settled', async () => {
+            await runWatch();
+            axios.mockClear();
+
+            // Nothing queued yet.
+            await queueTick();
+            expect(axios).not.toHaveBeenCalled();
+
+            watcherHandler('change')(indexTwig());
+            await queueTick();
+            // Still within the debounce window.
+            expect(axios).not.toHaveBeenCalled();
+
+            const now = Date.now();
+            vi.spyOn(Date, 'now').mockReturnValue(now + 1000);
+            await queueTick();
+            expect(syncedUrls()).toEqual([`https://sync.sitepack.dev/themes/${THEME_UUID}/templates/index.twig`]);
+
+            // A processed entry leaves the queue.
+            axios.mockClear();
+            await queueTick();
+            expect(axios).not.toHaveBeenCalled();
+        });
+
+        it('does not sync a queued file that was removed before it settled', async () => {
+            await runWatch();
+            axios.mockClear();
+
+            const added = path.join(themeDir, 'templates', 'gone.twig');
+            watcherHandler('add')(added);
+            vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1000);
+            await queueTick();
+
+            expect(axios).not.toHaveBeenCalled();
+        });
+
+        it('does not sync files outside the theme structure', async () => {
+            fs.writeFileSync(path.join(themeDir, 'README.md'), '# My theme');
+            await runWatch();
+            axios.mockClear();
+
+            watcherHandler('add')(path.join(themeDir, 'README.md'));
+            vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1000);
+            await queueTick();
+
+            expect(axios).not.toHaveBeenCalled();
+        });
+
+        it('drops a queued file that is deleted', async () => {
+            await runWatch();
+            axios.mockClear();
+
+            watcherHandler('change')(indexTwig());
+            watcherHandler('unlink')(indexTwig());
+            await waitFor(() => logged('✓ Deleted: templates/index.twig'));
+            axios.mockClear();
+
+            vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1000);
+            await queueTick();
+            expect(axios).not.toHaveBeenCalled();
+        });
+    });
+
+    it('stops the watcher on Ctrl+C', async () => {
+        await runWatch();
+        const exit = vi.spyOn(process, 'exit').mockImplementation(() => {});
+        watcherMock.close.mockClear();
+
+        const [handler] = process.listeners('SIGINT').filter((listener) => !sigintListeners.includes(listener));
+        handler();
+
+        expect(watcherMock.close).toHaveBeenCalled();
+        expect(logged('Stopping watch...')).toBe(true);
+        expect(exit).toHaveBeenCalled();
     });
 });

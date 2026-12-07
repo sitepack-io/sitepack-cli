@@ -225,4 +225,113 @@ describe('sitepack theme:link', () => {
         expect(spinner.fail).toHaveBeenCalledWith(expect.stringContaining('Partner not found or no access!'));
         expect(readThemeJson().uuid).toBe(LOCAL_UUID);
     });
+
+    it('needs a login', async () => {
+        await saveToken({ access_token: 'token-abc', expires_at: Date.now() - 1 });
+
+        await runLink(['trailhead']);
+
+        expect(axios).not.toHaveBeenCalled();
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('You must be logged in'));
+    });
+
+    it('stops when theme.json is not valid JSON', async () => {
+        fs.writeFileSync(path.join(themeDir, 'theme.json'), '{ "uuid": broken }');
+
+        await runLink(['trailhead']);
+
+        expect(axios).not.toHaveBeenCalled();
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Error reading theme.json'));
+    });
+
+    it('stops when no organization can be selected', async () => {
+        await saveSelectedPartner(null);
+        axios.mockRejectedValue(new Error('Partner list unavailable'));
+
+        await runLink(['trailhead']);
+
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Error: Partner list unavailable'));
+        expect(initCalls()).toHaveLength(0);
+        expect(readThemeJson().uuid).toBe(LOCAL_UUID);
+    });
+
+    it('stops when the theme list cannot be fetched', async () => {
+        axios.mockRejectedValue({ message: 'Request failed with status code 500', response: { status: 500, data: { error: 'Server down' } } });
+
+        await runLink(['trailhead']);
+
+        expect(spinner.fail).toHaveBeenCalledWith(expect.stringContaining('Failed to fetch themes: Server down'));
+        expect(initCalls()).toHaveLength(0);
+    });
+
+    it('treats a list response without themes as an empty list', async () => {
+        axios.mockImplementation(async (config) => {
+            if (config.url.endsWith('/api/console/themes/list')) {
+                return { data: { status: 'success' } };
+            }
+            return { data: { status: 'success', theme: { uuid: NEW_UUID } } };
+        });
+
+        await runLink(['trailhead']);
+
+        expect(inquirer.prompt).not.toHaveBeenCalled();
+        expect(readThemeJson().uuid).toBe(NEW_UUID);
+    });
+
+    it('names the theme after its directory when theme.json has no name', async () => {
+        fsExtra.writeJsonSync(path.join(themeDir, 'theme.json'), { uuid: LOCAL_UUID, author: 'SitePack' });
+        serverWithThemes([]);
+
+        await runLink(['trailhead']);
+
+        expect(initCalls()[0][0].data.name).toBe('trailhead');
+    });
+
+    it('does not touch theme.json when SitePack issues no uuid', async () => {
+        axios.mockImplementation(async (config) => {
+            if (config.url.endsWith('/api/console/themes/list')) {
+                return { data: { status: 'success', themes: [] } };
+            }
+            return { data: { status: 'success' } };
+        });
+
+        await runLink(['trailhead']);
+
+        expect(spinner.fail).toHaveBeenCalledWith(expect.stringContaining('No UUID received from the SitePack API.'));
+        expect(readThemeJson().uuid).toBe(LOCAL_UUID);
+    });
+
+    it('leaves the author empty when the account cannot be read', async () => {
+        fsExtra.writeJsonSync(path.join(themeDir, 'theme.json'), { uuid: '', name: 'Trailhead', author: '' });
+        axios.mockImplementation(async (config) => {
+            if (config.url.endsWith('/api/authentication/oauth/whoami')) {
+                throw new Error('whoami unavailable');
+            }
+            if (config.url.endsWith('/api/console/themes/list')) {
+                return { data: { status: 'success', themes: [] } };
+            }
+            return { data: { status: 'success', theme: { uuid: NEW_UUID } } };
+        });
+
+        await runLink(['trailhead']);
+
+        expect(readThemeJson()).toEqual({ uuid: NEW_UUID, name: 'Trailhead', author: '' });
+    });
+
+    it('leaves the author empty when the account has no name', async () => {
+        fsExtra.writeJsonSync(path.join(themeDir, 'theme.json'), { uuid: '', name: 'Trailhead' });
+        axios.mockImplementation(async (config) => {
+            if (config.url.endsWith('/api/authentication/oauth/whoami')) {
+                return { data: { email: 'nameless@example.com' } };
+            }
+            if (config.url.endsWith('/api/console/themes/list')) {
+                return { data: { status: 'success', themes: [] } };
+            }
+            return { data: { status: 'success', theme: { uuid: NEW_UUID } } };
+        });
+
+        await runLink(['trailhead']);
+
+        expect(readThemeJson()).toEqual({ uuid: NEW_UUID, name: 'Trailhead' });
+    });
 });

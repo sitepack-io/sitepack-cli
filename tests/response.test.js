@@ -77,6 +77,16 @@ describe('describeApiError', () => {
         expect(describeApiError({ message: 'connect ECONNREFUSED' })).toBe('connect ECONNREFUSED');
     });
 
+    it('describes an error without a message at all', () => {
+        expect(describeApiError({})).toBe('Unknown error');
+        expect(describeApiError(undefined)).toBe('Unknown error');
+    });
+
+    it('ignores a body that is neither text nor an object', () => {
+        const error = { response: { status: 404, data: 42 } };
+        expect(describeApiError(error)).toBe('the server rejected the request (HTTP 404).');
+    });
+
     it('handles a plain text body', () => {
         const error = { response: { status: 400, data: 'Something went wrong' } };
         expect(describeApiError(error)).toBe('Something went wrong');

@@ -30,7 +30,7 @@ jobs:
       - install-dependencies
       - run:
           name: "Run Vitest tests"
-          command: yarn test --reporter=default --reporter=junit --outputFile=./test-results/vitest/results.xml
+          command: yarn test --coverage --reporter=default --reporter=junit --outputFile=./test-results/vitest/results.xml
       - store_test_results:
           path: ./test-results
 

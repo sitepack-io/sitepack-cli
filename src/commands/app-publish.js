@@ -105,9 +105,9 @@ export default function(program) {
             // Advice from the server about accepted files; shown once the sync is done.
             const warnings = [];
 
+            // Only called for files that passed the .sitepackignore filter below.
             const uploadFile = async (filePath) => {
                 const relativePath = path.relative(process.cwd(), filePath);
-                if (ig.ignores(relativePath)) return;
 
                 const ext = path.extname(filePath).slice(1).toLowerCase();
                 if (!allowedTypes[ext]) return;
