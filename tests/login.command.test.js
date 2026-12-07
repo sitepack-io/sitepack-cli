@@ -111,9 +111,12 @@ describe('sitepack login', () => {
         poll(axios.post);
         await login;
 
-        // The login itself worked, so the token must survive.
+        // The login itself worked, so the token must survive and it is not an authentication error.
         expect((await getToken()).access_token).toBe('access-1');
-        expect(output.join('\n')).toContain('Authentication failed');
+        expect(output.join('\n')).toContain('Logged in successfully!');
+        expect(output.join('\n')).toContain('Could not select an organization:');
+        expect(output.join('\n')).toContain('sitepack partner:change-organisation');
+        expect(output.join('\n')).not.toContain('Authentication failed');
     });
 
     it('reports a denied authorization', async () => {

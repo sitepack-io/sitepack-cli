@@ -7,7 +7,7 @@ vi.mock('child_process', async (importOriginal) => {
 });
 
 const { spawn } = await import('child_process');
-const { runCommand } = await import('../src/utils/command.js');
+const { runCommand, quoteShellArgument } = await import('../src/utils/command.js');
 
 const node = process.execPath;
 
@@ -88,6 +88,31 @@ describe('runCommand', () => {
         });
     });
 
+    it('keeps an argument with spaces and shell characters as one argument', async () => {
+        const output = await runCommand('printf', ['%s|', 'my theme', "it's; rm -rf ~", '$HOME', 'plain'], { shell: true });
+
+        expect(output).toBe("my theme|it's; rm -rf ~|$HOME|plain|");
+    });
+
+    it('quotes arguments with spaces for cmd.exe on Windows', async () => {
+        Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+        spawn.mockImplementationOnce(() => fakeChild(0));
+
+        await runCommand('git', ['clone', 'https://github.com/sitepack-io/sitepack-theme-skeleton.git', 'C:\\Themes\\My Theme']);
+
+        expect(spawn).toHaveBeenLastCalledWith(
+            'git clone https://github.com/sitepack-io/sitepack-theme-skeleton.git "C:\\Themes\\My Theme"',
+            [],
+            expect.objectContaining({ shell: true }),
+        );
+    });
+
+    it('rejects with a clear message when the command cannot be started', async () => {
+        await expect(runCommand('sitepack-no-such-command', ['--version'])).rejects.toThrow(
+            /^Could not run sitepack-no-such-command: spawn sitepack-no-such-command ENOENT/,
+        );
+    });
+
     it('lets an explicit shell option win on Windows', async () => {
         Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
         spawn.mockImplementationOnce(() => fakeChild(0, 'ok'));
@@ -98,5 +123,21 @@ describe('runCommand', () => {
             shell: false,
             stdio: ['inherit', 'pipe', 'pipe'],
         });
+    });
+});
+
+describe('quoteShellArgument', () => {
+    it.each([
+        ['plain', false, 'plain'],
+        ['https://example.com/a.git', false, 'https://example.com/a.git'],
+        ['my theme', false, "'my theme'"],
+        ["it's", false, "'it'\\''s'"],
+        ['', false, "''"],
+        ['my theme', true, '"my theme"'],
+        ['say "hi"', true, '"say \\"hi\\""'],
+        ['C:\\dir with space\\', true, '"C:\\dir with space\\\\"'],
+        ['a\\"b c', true, '"a\\\\\\"b c"'],
+    ])('quotes %j (windows: %s) as %s', (argument, windows, expected) => {
+        expect(quoteShellArgument(argument, windows)).toBe(expected);
     });
 });

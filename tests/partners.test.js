@@ -110,8 +110,29 @@ describe('partners', () => {
 
             await expect(selectPartner()).rejects.toThrow('exit 0');
 
-            expect(open).toHaveBeenCalledWith('https://api.sitepack.eu/partners/register');
+            expect(open).toHaveBeenCalledWith('https://admin.sitepack.eu/partners/register');
             expect(await getSelectedPartner()).toBeNull();
+        });
+
+        it('stops without saving when exiting for a new organization returns', async () => {
+            await saveToken({ access_token: 'abc' });
+            axios.mockResolvedValue({ data: { partners: [{ uuid: 'p1', company_name: 'Partner One' }] } });
+            inquirer.prompt.mockResolvedValue({ partnerUuid: 'CREATE_NEW' });
+            vi.spyOn(process, 'exit').mockImplementation(() => undefined);
+
+            expect(await selectPartner()).toBeNull();
+
+            expect(open).toHaveBeenCalledWith('https://admin.sitepack.eu/partners/register');
+            expect(await getSelectedPartner()).toBeNull();
+        });
+
+        it('falls back to the uuid when the chosen partner has no name', async () => {
+            await saveToken({ access_token: 'abc' });
+            axios.mockResolvedValue({ data: { partners: [{ uuid: 'p1' }] } });
+            inquirer.prompt.mockResolvedValue({ partnerUuid: 'p1' });
+
+            expect(await selectPartner()).toBe('p1');
+            expect(env.output.join('\n')).toContain('Organization selected: p1');
         });
     });
 });

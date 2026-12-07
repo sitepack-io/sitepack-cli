@@ -67,11 +67,17 @@ export default function(program) {
             const appCdnUrl = await getAppCdnUrl();
 
             // 4. Ensure partner is selected
-            await ensurePartnerSelected();
-            const partnerUuid = await getSelectedPartner();
+            let partnerUuid;
+            try {
+                await ensurePartnerSelected();
+                partnerUuid = await getSelectedPartner();
+            } catch (err) {
+                console.log(chalk.red('Error: ' + err.message));
+                return;
+            }
 
             if (!partnerUuid) {
-                console.log(chalk.red('Error: No partner organization selected. Use "sitepack partner:select" to select one.'));
+                console.log(chalk.red('Error: No partner organization selected. Use "sitepack partner:change-organisation" to select one.'));
                 return;
             }
 

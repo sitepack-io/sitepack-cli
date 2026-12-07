@@ -118,6 +118,11 @@ function checkThemeJson(root, report) {
         return null;
     }
 
+    if (theme === null || typeof theme !== 'object' || Array.isArray(theme)) {
+        report(check, 'error', 'must hold a JSON object with the theme settings', { file });
+        return null;
+    }
+
     if (!theme.name) report(check, 'error', `"name" is empty`, { file });
     if (!theme.author) report(check, 'warning', `"author" is empty`, { file });
     if (!theme.version) report(check, 'warning', `"version" is empty (core falls back to 1.0.0)`, { file });
@@ -187,7 +192,7 @@ function checkThemeJson(root, report) {
  */
 function checkRequiredApps(theme, file, report) {
     const check = 'themeJson';
-    if (theme === null || typeof theme !== 'object' || !('requires_apps' in theme)) return;
+    if (!('requires_apps' in theme)) return;
 
     const apps = theme.requires_apps;
     if (!Array.isArray(apps)) {
@@ -263,7 +268,8 @@ function checkAppBlocks(theme, twig, report) {
         }
     }
 
-    const homeKey = (theme?.templates ?? []).find((t) => isHomeTemplateKey(t?.key))?.key;
+    const templates = Array.isArray(theme?.templates) ? theme.templates : [];
+    const homeKey = templates.find((t) => isHomeTemplateKey(t?.key))?.key;
     for (const [where, hooks] of Object.entries(REQUIRED_APP_BLOCKS)) {
         const location = where === 'home template' ? `templates/${homeKey ?? 'index'}.twig` : where;
         // A missing template is reported once under Templates, not once per hook.

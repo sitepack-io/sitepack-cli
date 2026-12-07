@@ -25,6 +25,7 @@ const axios = (await import('axios')).default;
 const inquirer = (await import('inquirer')).default;
 const spinner = (await import('ora')).__spinner;
 
+const { ensurePartnerSelected } = await import('../src/utils/partners.js');
 const appPublishCommand = (await import('../src/commands/app-publish.js')).default;
 const { saveToken } = await import('../src/utils/auth.js');
 
@@ -64,6 +65,20 @@ describe('sitepack app:publish without an organization', () => {
         await program.parseAsync(['node', 'sitepack', 'app:publish']);
 
         expect(console.log).toHaveBeenCalledWith(expect.stringContaining('No partner organization selected'));
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('sitepack partner:change-organisation'));
+        expect(spinner.start).not.toHaveBeenCalled();
+        expect(axios).not.toHaveBeenCalled();
+    });
+
+    it('reports a failing organization picker instead of crashing', async () => {
+        ensurePartnerSelected.mockRejectedValueOnce(new Error('Not logged in. Use "sitepack login" to log in.'));
+        const program = new Command();
+        program.exitOverride();
+        appPublishCommand(program);
+
+        await expect(program.parseAsync(['node', 'sitepack', 'app:publish'])).resolves.toBeDefined();
+
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Error: Not logged in.'));
         expect(spinner.start).not.toHaveBeenCalled();
         expect(axios).not.toHaveBeenCalled();
     });
