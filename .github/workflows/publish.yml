@@ -84,13 +84,17 @@ jobs:
         if: steps.bump.outputs.bump != 'none'
         run: npm install -g npm@latest
 
+      # yarn.lock is the lock file this repo maintains (CircleCI uses it too);
+      # package-lock.json is out of date, so npm ci refuses it.
       - name: Install dependencies
         if: steps.bump.outputs.bump != 'none'
-        run: npm ci
+        run: |
+          npm install -g yarn@1.22.22
+          yarn install --frozen-lockfile
 
       - name: Run tests
         if: steps.bump.outputs.bump != 'none'
-        run: npm test
+        run: yarn test
 
       - name: Bump the version in package.json and package-lock.json
         if: steps.bump.outputs.bump != 'none'
