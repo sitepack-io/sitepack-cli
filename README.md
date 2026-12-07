@@ -232,3 +232,16 @@ sitepack app:publish
 | `sitepack --help` | Show help for all commands |
 
 For more detailed information, visit [sitepack.dev](https://sitepack.dev).
+
+## Releasing (maintainers)
+
+Every merge to `main` releases a new version to npm. The publish workflow bumps the version in `package.json` and `package-lock.json`, commits that to `main`, tags it and publishes with npm Trusted Publishing. You never change the version by hand.
+
+The label on the pull request decides the bump:
+
+| Label | Example |
+| --- | --- |
+| none | `1.2.3` to `1.2.4` |
+| `release:minor` | `1.2.3` to `1.3.0` |
+| `release:major` | `1.2.3` to `2.0.0` |
+| `release:none` | no release |

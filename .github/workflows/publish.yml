@@ -1,56 +1,124 @@
 name: Publish to NPM
 
+# Every merge to main releases a new version: bump package.json and
+# package-lock.json, commit that to main, tag it and publish to npm.
+#
+# The bump follows the label on the merged pull request:
+#   release:major  1.2.3 -> 2.0.0
+#   release:minor  1.2.3 -> 1.3.0
+#   (no label)     1.2.3 -> 1.2.4
+#   release:none   no release
+#
+# Publishing uses npm Trusted Publishing (OIDC), so there is no NPM_TOKEN.
+# npm trusts this exact file name (publish.yml): do not rename it.
+
 on:
   push:
-    tags:
-      - '*'
+    branches:
+      - main
 
-# npm Trusted Publishing: GitHub Actions gets a short-lived OIDC token per run,
-# npm exchanges it for a publish credential. No NPM_TOKEN secret, nothing expires.
 permissions:
-  contents: read
+  contents: write
+  pull-requests: read
   id-token: write
+
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
 
 jobs:
   publish:
     runs-on: ubuntu-latest
+    # Skip the bump commit this workflow pushes itself.
+    if: ${{ !contains(github.event.head_commit.message, '[skip release]') }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      # Only the repo admins may publish. Tag creation is already limited to
-      # admins by the "tags" ruleset; this is the second lock.
-      - name: Only maintainers may publish
+      # Only the repo admins may release. Merging to main already needs a
+      # code owner review; this is the second lock.
+      - name: Only maintainers may release
         run: |
           case "$GITHUB_ACTOR" in
-            Petervw|martinvw82) echo "Publish started by $GITHUB_ACTOR" ;;
-            *) echo "::error::$GITHUB_ACTOR may not publish sitepack-cli"; exit 1 ;;
+            Petervw|martinvw82) echo "Release started by $GITHUB_ACTOR" ;;
+            *) echo "::error::$GITHUB_ACTOR may not release sitepack-cli"; exit 1 ;;
           esac
 
-      - name: Tag must point at a commit on main
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Make sure main did not move on
         run: |
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::Tag $GITHUB_REF_NAME ($GITHUB_SHA) is not on main, refusing to publish"
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            echo "::error::main moved on after $GITHUB_SHA, the newer push releases instead"
             exit 1
           fi
 
+      - name: Pick the version bump from the pull request label
+        id: bump
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          labels=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '[.[].labels[].name] | join(",")')
+          echo "Pull request labels: ${labels:-none}"
+          case ",$labels," in
+            *,release:none,*)  bump=none ;;
+            *,release:major,*) bump=major ;;
+            *,release:minor,*) bump=minor ;;
+            *)                 bump=patch ;;
+          esac
+          echo "Version bump: $bump"
+          echo "bump=$bump" >> "$GITHUB_OUTPUT"
+
       - name: Setup Node.js
+        if: steps.bump.outputs.bump != 'none'
         uses: actions/setup-node@v4
         with:
           node-version: '26'
           registry-url: 'https://registry.npmjs.org'
 
       - name: Ensure npm supports trusted publishing (11.5.1+)
+        if: steps.bump.outputs.bump != 'none'
         run: npm install -g npm@latest
 
       - name: Install dependencies
+        if: steps.bump.outputs.bump != 'none'
         run: npm ci
 
       - name: Run tests
+        if: steps.bump.outputs.bump != 'none'
         run: npm test
 
+      - name: Bump the version in package.json and package-lock.json
+        if: steps.bump.outputs.bump != 'none'
+        id: version
+        run: |
+          version=$(npm version "${{ steps.bump.outputs.bump }}" --no-git-tag-version)
+          version=${version#v}
+          if npm view "sitepack-cli@$version" version >/dev/null 2>&1; then
+            echo "::error::sitepack-cli@$version is already on npm"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/$version" >/dev/null; then
+            echo "::error::Tag $version already exists"
+            exit 1
+          fi
+          echo "New version: $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Commit and tag the release on main
+        if: steps.bump.outputs.bump != 'none'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json package-lock.json
+          git commit -m "Release $VERSION [skip release] [skip ci]"
+          git tag -a "$VERSION" -m "Release $VERSION"
+          # Atomic: either main and the tag both move, or neither does.
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/$VERSION"
+
       - name: Publish to NPM
+        if: steps.bump.outputs.bump != 'none'
         run: npm publish --access public
