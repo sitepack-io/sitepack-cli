@@ -18,7 +18,7 @@ on:
       - main
 
 permissions:
-  contents: write
+  contents: read
   pull-requests: read
   id-token: write
 
@@ -41,11 +41,14 @@ jobs:
             *) echo "::error::$GITHUB_ACTOR may not release sitepack-cli"; exit 1 ;;
           esac
 
+      # The deploy key (secret RELEASE_DEPLOY_KEY) may bypass the main and
+      # tags rulesets, so the release commit and tag can be pushed.
       - name: Checkout main
         uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
 
       - name: Make sure main did not move on
         run: |
