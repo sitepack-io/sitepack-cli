@@ -131,7 +131,7 @@ function checkThemeJson(root, report) {
     const seen = new Set();
     for (const setting of settings) {
         const name = setting?.key ?? '(no key)';
-        if (!setting?.key || !setting?.type || !('default' in (setting ?? {}))) {
+        if (!setting?.key || !setting?.type || !('default' in setting)) {
             report(check, 'error', `setting ${name} needs a key, a type and a default; core drops it otherwise`, { file });
             continue;
         }

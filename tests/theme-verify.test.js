@@ -3,6 +3,7 @@ import os from 'os';
 import path from 'path';
 import fs from 'fs';
 import { Command } from 'commander';
+import chalk from 'chalk';
 import { verifyTheme } from '../src/utils/theme-verify.js';
 import { REQUIRED_APP_BLOCKS, REQUIRED_TEMPLATES } from '../src/utils/theme-requirements.js';
 import themeVerifyCommand from '../src/commands/theme-verify.js';
@@ -290,6 +291,176 @@ describe('verifyTheme', () => {
             'warning: hardcoded colour: <a href="#top" style="color: rgb(0,0,0)">Top</a>',
         ]);
     });
+
+    it('reports a missing theme.json without reading further into it', () => {
+        fs.rmSync(path.join(dir, 'theme.json'));
+
+        const { theme, findings } = verifyTheme(dir);
+
+        expect(theme).toBeNull();
+        expect(messages(findings, 'structure')).toEqual(['error: theme.json is missing; run this inside a theme directory']);
+        expect(messages(findings, 'themeJson')).toEqual([]);
+        expect(messages(findings, 'templates')).toEqual([]);
+    });
+
+    it('reports a theme.json that is not valid JSON', () => {
+        write(dir, 'theme.json', '{ "name": broken }');
+
+        const { theme, findings } = verifyTheme(dir);
+
+        expect(theme).toBeNull();
+        expect(messages(findings, 'themeJson')).toEqual([expect.stringMatching(/^error: invalid JSON: /)]);
+    });
+
+    it('reports a theme.json that holds no object', () => {
+        write(dir, 'theme.json', '42');
+
+        const { findings } = verifyTheme(dir);
+
+        expect(messages(findings, 'themeJson')).toEqual([
+            'error: "name" is empty',
+            'warning: "author" is empty',
+            'warning: "version" is empty (core falls back to 1.0.0)',
+            'warning: "uuid" is empty',
+            'error: "settings" must be a list',
+        ]);
+        expect(messages(findings, 'templates')).toContain('error: theme.json declares no home template');
+    });
+
+    it('checks every setting and template field', () => {
+        edit(dir, 'theme.json', (s) => {
+            const theme = JSON.parse(s);
+            theme.settings.push(null);
+            theme.settings.push({ key: 'accent-color', type: 'colour', default: '#000' });
+            theme.settings.push({ key: 'brand-color', type: 'colour', label: 'Again', default: '#000' });
+            theme.templates.push(null);
+            theme.templates.push({ key: 'landing', name: 'Landing' });
+            theme.templates[0].fields.push(null);
+            theme.templates[0].fields.push({ key: 'hero-mode', type: 'slider', label: 'Mode' });
+            theme.templates[0].fields.push({ key: 'hero-layout', type: 'options', label: 'Layout' });
+            theme.templates[0].fields.push({ key: 'hero-size', type: 'options', label: 'Size', options: ['s', 'l'] });
+            theme.platform_colors.accent = 'brand-color';
+            return JSON.stringify(theme);
+        });
+        write(dir, 'templates/landing.twig', "{% extends 'layouts/base.twig' %}\n");
+
+        expect(messages(verifyTheme(dir).findings, 'themeJson')).toEqual([
+            'error: setting (no key) needs a key, a type and a default; core drops it otherwise',
+            'warning: setting accent-color has no label',
+            'error: setting brand-color is declared twice',
+            'error: template index field (no key) needs a key, a type and a label; core drops it otherwise',
+            'warning: template index field hero-mode has unknown type "slider"',
+            'error: template index field hero-layout is an options field without "options"',
+            'error: template (no key) needs a key and a name; core drops it otherwise',
+            'error: template landing needs a "fields" list',
+            'error: platform_colors: "accent" is not a platform colour; core ignores it',
+        ]);
+    });
+
+    it('accepts a theme.json without templates or platform colours', () => {
+        edit(dir, 'theme.json', (s) => {
+            const { templates, platform_colors, ...theme } = JSON.parse(s);
+            return JSON.stringify(theme);
+        });
+
+        const { findings } = verifyTheme(dir);
+
+        expect(messages(findings, 'themeJson')).toEqual([]);
+        expect(messages(findings, 'templates')).toEqual(['error: theme.json declares no home template']);
+        expect(messages(findings, 'appBlocks')).toEqual([]);
+    });
+
+    it('reports a missing base layout and templates that extend nothing', () => {
+        fs.rmSync(path.join(dir, 'layouts'), { recursive: true });
+        edit(dir, 'templates/page.twig', (s) => s.replace("{% extends 'layouts/base.twig' %}\n", ''));
+
+        expect(messages(verifyTheme(dir).findings, 'templates')).toEqual([
+            'error: layouts/base.twig is missing',
+            'warning: templates/page.twig does not extend a layout',
+        ]);
+    });
+
+    it('reports a custom template whose file is missing', () => {
+        edit(dir, 'theme.json', (s) => {
+            const theme = JSON.parse(s);
+            theme.templates.push({ key: 'landing', name: 'Landing', fields: [] });
+            return JSON.stringify(theme);
+        });
+
+        expect(messages(verifyTheme(dir).findings, 'templates')).toEqual([
+            'error: custom template "landing" is declared in theme.json but templates/landing.twig is missing',
+        ]);
+    });
+
+    it('warns about folders that are not part of a theme', () => {
+        write(dir, 'docs/readme.md', '');
+        write(dir, '.idea/workspace.xml', '');
+
+        expect(messages(verifyTheme(dir).findings, 'structure')).toEqual([
+            "warning: 'docs/' is not part of a theme and is never published",
+        ]);
+    });
+
+    it('reports translation files that are not a JSON object', () => {
+        write(dir, 'translations/fr.json', '["bonjour"]');
+        write(dir, 'translations/it.json', '{ broken');
+
+        expect(messages(verifyTheme(dir).findings, 'translations')).toEqual([
+            'error: must hold a JSON object of keys',
+            expect.stringMatching(/^error: invalid JSON: /),
+        ]);
+    });
+
+    it('skips the comparison with English when en.json is missing', () => {
+        fs.rmSync(path.join(dir, 'translations/en.json'));
+        write(dir, 'translations/nl.json', JSON.stringify({ extra: 'Alleen hier' }));
+
+        expect(messages(verifyTheme(dir).findings, 'translations')).toEqual([
+            'error: translations/en.json is missing',
+        ]);
+    });
+
+    it('warns about empty and unknown keys in other languages', () => {
+        write(dir, 'translations/en.json', JSON.stringify({ product: { title: 'Product', subtitle: '' }, count: 3 }));
+        write(dir, 'translations/nl.json', JSON.stringify({ product: { title: ' ', subtitle: '' }, count: 4, extra: 'Extra', unknown: '' }));
+
+        expect(messages(verifyTheme(dir).findings, 'translations')).toEqual([
+            "error: misses 'product.subtitle'",
+            "error: misses 'count'",
+            "error: misses 'product.subtitle'",
+            "error: misses 'count'",
+            "warning: 'product.title' is empty",
+            "warning: 'extra' is not in translations/en.json, so other languages have no fallback for it",
+            "warning: 'unknown' is not in translations/en.json, so other languages have no fallback for it",
+        ]);
+    });
+
+    it('reads CSS from <style> blocks in Twig', () => {
+        write(dir, 'snippets/style.twig', [
+            '<style>',
+            '.hero { color: #abc; }',
+            '</style>',
+            '<p>#abc is plain text here</p>',
+            '<img src="logo.png" alt="Logo">',
+        ].join('\n'));
+
+        expect(messages(verifyTheme(dir).findings, 'design')).toEqual([
+            'warning: hardcoded colour: .hero { color: #abc; }',
+        ]);
+    });
+
+    it('accepts variables generated from colour, pixels and font settings', () => {
+        edit(dir, 'theme.json', (s) => {
+            const theme = JSON.parse(s);
+            theme.settings.push({ key: 'gap', type: 'pixels', label: 'Gap', default: 8 });
+            theme.settings.push({ key: 'title', type: 'text', label: 'Title', default: '' });
+            theme.settings.push(null);
+            return JSON.stringify(theme);
+        });
+        write(dir, 'assets/css/extra.css', '.a { color: var(--brand-color-text); margin: var(--gap); }\n');
+
+        expect(messages(verifyTheme(dir).findings, 'design')).toEqual([]);
+    });
 });
 
 describe('sitepack theme:verify', () => {
@@ -358,5 +529,47 @@ describe('sitepack theme:verify', () => {
 
         expect(process.exitCode).toBe(1);
         expect(output.join('\n')).toContain('no theme.json');
+    });
+
+    it('lists findings by check, with their file, line and hint', async () => {
+        fs.rmSync(path.join(dir, 'templates/tag.twig'));
+        write(dir, 'snippets/bad.twig', '{{ content.body|raw }}\n');
+
+        await run([dir]);
+
+        const text = output.join('\n');
+        expect(process.exitCode).toBe(1);
+        expect(text).toContain('templates/tag.twig  ');
+        expect(text).toContain('snippets/bad.twig:1  ');
+        expect(text).toContain('→ use |sitepack_html');
+        expect(text).toContain('Fix these before you publish.');
+    });
+
+    it('lists a finding that has no file', async () => {
+        write(dir, '.sitepackignore', 'theme.json\n');
+
+        await run([dir]);
+
+        expect(process.exitCode).toBe(1);
+        expect(output).toContain(`    ${chalk.red('theme.json is missing; run this inside a theme directory')}`);
+    });
+
+    it('names a theme with an unreadable theme.json after its directory', async () => {
+        write(dir, 'theme.json', '{ broken');
+
+        await run([dir]);
+
+        expect(output.join('\n')).toContain(path.basename(dir));
+        expect(process.exitCode).toBe(1);
+    });
+
+    it('prints JSON without a name or version when theme.json is unreadable', async () => {
+        write(dir, 'theme.json', '{ broken');
+
+        await run([dir, '--json']);
+
+        const result = JSON.parse(output.join('\n'));
+        expect(result.theme).toEqual({ name: null, version: null, path: dir });
+        expect(result.passed).toBe(false);
     });
 });

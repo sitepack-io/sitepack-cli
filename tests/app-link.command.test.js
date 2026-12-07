@@ -199,4 +199,79 @@ describe('sitepack app:link', () => {
         expect(spinner.fail).toHaveBeenCalledWith(expect.stringContaining('Partner not found or no access!'));
         expect(readAppJson().uuid).toBe(LOCAL_UUID);
     });
+
+    it('needs a login', async () => {
+        await saveToken({ access_token: 'token-abc', expires_at: Date.now() - 1 });
+
+        await runLink(['exit-popup']);
+
+        expect(axios).not.toHaveBeenCalled();
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('You must be logged in'));
+    });
+
+    it('stops when app.json is not valid JSON', async () => {
+        fs.writeFileSync(path.join(appDir, 'app.json'), '{ "uuid": broken }');
+
+        await runLink(['exit-popup']);
+
+        expect(axios).not.toHaveBeenCalled();
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Error reading app.json'));
+    });
+
+    it('stops when no organization can be selected', async () => {
+        await saveSelectedPartner(null);
+        axios.mockRejectedValue(new Error('Partner list unavailable'));
+
+        await runLink(['exit-popup']);
+
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Error: Partner list unavailable'));
+        expect(initCalls()).toHaveLength(0);
+        expect(readAppJson().uuid).toBe(LOCAL_UUID);
+    });
+
+    it('stops when the app list cannot be fetched', async () => {
+        axios.mockRejectedValue({ message: 'Request failed with status code 500', response: { status: 500, data: { error: 'Server down' } } });
+
+        await runLink(['exit-popup']);
+
+        expect(spinner.fail).toHaveBeenCalledWith(expect.stringContaining('Failed to fetch apps: Server down'));
+        expect(initCalls()).toHaveLength(0);
+    });
+
+    it('treats a list response without apps as an empty list', async () => {
+        axios.mockImplementation(async (config) => {
+            if (config.url.endsWith('/api/console/apps/list')) {
+                return { data: { status: 'success' } };
+            }
+            return { data: { status: 'success', app: { uuid: NEW_UUID } } };
+        });
+
+        await runLink(['exit-popup']);
+
+        expect(inquirer.prompt).not.toHaveBeenCalled();
+        expect(readAppJson().uuid).toBe(NEW_UUID);
+    });
+
+    it('names the app after its directory when app.json has no name', async () => {
+        fsExtra.writeJsonSync(path.join(appDir, 'app.json'), { uuid: LOCAL_UUID, author: 'SitePack' });
+        serverWithApps([]);
+
+        await runLink(['exit-popup']);
+
+        expect(initCalls()[0][0].data.name).toBe('exit-popup');
+    });
+
+    it('does not touch app.json when SitePack issues no uuid', async () => {
+        axios.mockImplementation(async (config) => {
+            if (config.url.endsWith('/api/console/apps/list')) {
+                return { data: { status: 'success', apps: [] } };
+            }
+            return { data: { status: 'success' } };
+        });
+
+        await runLink(['exit-popup']);
+
+        expect(spinner.fail).toHaveBeenCalledWith(expect.stringContaining('No UUID received from the SitePack API.'));
+        expect(readAppJson().uuid).toBe(LOCAL_UUID);
+    });
 });

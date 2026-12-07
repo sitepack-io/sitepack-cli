@@ -292,4 +292,72 @@ describe('sitepack app:publish', () => {
 
         expect(axios).not.toHaveBeenCalled();
     });
+
+    it('names the app by its uuid when app.json has no name', async () => {
+        fsExtra.writeJsonSync(path.join(appDir, 'app.json'), { uuid: APP_UUID });
+
+        await runPublish();
+
+        expect(inquirer.prompt.mock.calls[0][0][0].message).toContain(`publish app "${APP_UUID}"`);
+    });
+
+    it('skips file types the server does not accept', async () => {
+        fs.writeFileSync(path.join(appDir, 'templates', 'notes.txt'), 'scratch');
+
+        await runPublish();
+
+        expect(requestedUrls().some((url) => url.endsWith('notes.txt'))).toBe(false);
+        expect(spinner.fail).not.toHaveBeenCalled();
+    });
+
+    it('shows the advice the server returns for an uploaded file', async () => {
+        axios.mockImplementation(async (config) => {
+            if (config.url.endsWith('/templates/index.twig')) {
+                return { data: { status: 'ok', warnings: ['Use |escape for user input', ''] } };
+            }
+            return { data: { status: 'ok' } };
+        });
+
+        await runPublish();
+
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining(`! ${path.join('templates', 'index.twig')}: Use |escape for user input`));
+        expect(console.log).toHaveBeenCalledTimes(1);
+    });
+
+    it('prints the publish response with --debug', async () => {
+        axios.mockResolvedValue({ data: { status: 'ok', version: 7 } });
+
+        await runPublish(['--debug']);
+
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('[DEBUG] Publish response:'));
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('"version": 7'));
+    });
+
+    it('prints the error response with --debug when publishing fails', async () => {
+        axios.mockImplementation(async (config) => {
+            if (config.url.endsWith('/publish')) {
+                return Promise.reject({ response: { status: 400, data: { error: 'Nothing to publish' } } });
+            }
+            return { data: { status: 'ok' } };
+        });
+
+        await runPublish(['--debug']);
+
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('[DEBUG] Publish error response:'));
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('"error": "Nothing to publish"'));
+    });
+
+    it('has no error response to print with --debug when the network fails', async () => {
+        axios.mockImplementation(async (config) => {
+            if (config.url.endsWith('/publish')) {
+                return Promise.reject(new Error('socket hang up'));
+            }
+            return { data: { status: 'ok' } };
+        });
+
+        await runPublish(['--debug']);
+
+        expect(spinner.fail).toHaveBeenCalledWith(expect.stringContaining('socket hang up'));
+        expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('[DEBUG] Publish error response:'));
+    });
 });

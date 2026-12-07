@@ -19,12 +19,23 @@ vi.mock('ora', () => {
     return { default: vi.fn(() => spinner), __spinner: spinner };
 });
 vi.mock('../src/utils/notify.js', () => ({ notifyFailure: vi.fn() }));
+// Pass-through wrappers so a single test can bend these helpers.
+vi.mock('../src/utils/partners.js', async (importOriginal) => {
+    const original = await importOriginal();
+    return { ...original, ensurePartnerSelected: vi.fn(original.ensurePartnerSelected) };
+});
+vi.mock('../src/utils/theme-files.js', async (importOriginal) => {
+    const original = await importOriginal();
+    return { ...original, listPublishableFiles: vi.fn(original.listPublishableFiles) };
+});
 
 const axios = (await import('axios')).default;
 const inquirer = (await import('inquirer')).default;
 const oraModule = await import('ora');
 const spinner = oraModule.__spinner;
 const { notifyFailure } = await import('../src/utils/notify.js');
+const { ensurePartnerSelected } = await import('../src/utils/partners.js');
+const { listPublishableFiles } = await import('../src/utils/theme-files.js');
 
 let tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'sitepack-home-'));
 
@@ -349,8 +360,8 @@ describe('sitepack theme:publish', () => {
 
     /**
      * The server only accepts theme.json at the theme root. The CLI used to
-     * upload every root file, so a theme with a README.md — or the CLI's own
-     * sitepack.config.json — had its whole publish rejected with a 422.
+     * upload every root file, so a theme with a README.md (or the CLI's own
+     * sitepack.config.json) had its whole publish rejected with a 422.
      */
     it('does not upload root files the server does not accept', async () => {
         fs.writeFileSync(path.join(themeDir, 'README.md'), '# My theme');
@@ -376,5 +387,94 @@ describe('sitepack theme:publish', () => {
         await runPublish();
 
         expect(requests().some((c) => c.url.includes('index.twig'))).toBe(false);
+    });
+    it('names the theme by its uuid when theme.json has no name', async () => {
+        fsExtra.writeJsonSync(path.join(themeDir, 'theme.json'), { uuid: THEME_UUID });
+        inquirer.prompt.mockResolvedValue({ confirmPublish: false });
+
+        await runPublish();
+
+        const [[question]] = inquirer.prompt.mock.calls[0];
+        expect(question.message).toContain(`"${THEME_UUID}"`);
+    });
+
+    it('refuses to run when no partner organization is selected', async () => {
+        await saveSelectedPartner(null);
+        ensurePartnerSelected.mockResolvedValueOnce(undefined);
+
+        await runPublish();
+
+        expect(axios).not.toHaveBeenCalled();
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('No partner organization selected'));
+    });
+
+    /**
+     * uploadFile keeps its own ignore and file type guards, so a file list that
+     * slips something through still never reaches the server.
+     */
+    it('never uploads ignored or unsupported files, whatever the file list says', async () => {
+        fs.writeFileSync(path.join(themeDir, '.sitepackignore'), 'templates/secret.twig\n');
+        fs.writeFileSync(path.join(themeDir, 'templates', 'secret.twig'), 'secret');
+        fs.writeFileSync(path.join(themeDir, 'templates', 'notes.txt'), 'notes');
+        listPublishableFiles.mockResolvedValueOnce(['templates/index.twig', 'templates/notes.txt', 'templates/secret.twig']);
+        axios.mockResolvedValue({ data: { status: 'ok', version: 1 } });
+
+        await runPublish();
+
+        const urls = requests().map((c) => c.url);
+        expect(urls).toContain(`https://sync.sitepack.dev/themes/${THEME_UUID}/templates/index.twig`);
+        expect(urls.some((url) => url.includes('notes.txt'))).toBe(false);
+        expect(urls.some((url) => url.includes('secret.twig'))).toBe(false);
+    });
+
+    it('lists the advice the server sent with accepted uploads once the sync is done', async () => {
+        axios.mockImplementation(async (config) => {
+            if (config.url.endsWith('templates/index.twig')) {
+                return { data: { status: 'ok', warnings: ['Use a label for this input', ''] } };
+            }
+            return { data: { status: 'ok', version: 2 } };
+        });
+
+        await runPublish();
+
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('! templates/index.twig: Use a label for this input'));
+        expect(console.log.mock.calls.filter(([line]) => String(line).includes('! templates/index.twig')).length).toBe(1);
+    });
+
+    it('prints the publish response in debug mode', async () => {
+        axios.mockResolvedValue({ data: { status: 'ok', version: 3 } });
+
+        await runPublish(['--debug']);
+
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('[DEBUG] Publish response:'));
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('"version": 3'));
+    });
+
+    it('prints the publish error response in debug mode', async () => {
+        axios.mockImplementation(async (config) => {
+            if (config.url.endsWith('/publish')) {
+                return Promise.reject({ response: { status: 500, data: { error: 'Release crashed' } } });
+            }
+            return { data: { status: 'ok' } };
+        });
+
+        await runPublish(['--debug']);
+
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('[DEBUG] Publish error response:'));
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Release crashed'));
+    });
+
+    it('has no error response to print in debug mode when the publish never reached the server', async () => {
+        axios.mockImplementation(async (config) => {
+            if (config.url.endsWith('/publish')) {
+                return Promise.reject(new Error('socket hang up'));
+            }
+            return { data: { status: 'ok' } };
+        });
+
+        await runPublish(['--debug']);
+
+        expect(spinner.fail).toHaveBeenCalledWith(expect.stringContaining('socket hang up'));
+        expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('[DEBUG] Publish error response:'));
     });
 });
