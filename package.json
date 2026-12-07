@@ -27,5 +27,9 @@
   "devDependencies": {
     "vitest": "^4.1.10"
   },
-  "packageManager": "yarn@1.22.22"
+  "packageManager": "yarn@1.22.22",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sitepack-io/sitepack-cli.git"
+  }
 }

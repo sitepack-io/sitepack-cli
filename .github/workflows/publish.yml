@@ -5,6 +5,12 @@ on:
     tags:
       - '*'
 
+# npm Trusted Publishing: GitHub Actions gets a short-lived OIDC token per run,
+# npm exchanges it for a publish credential. No NPM_TOKEN secret, nothing expires.
+permissions:
+  contents: read
+  id-token: write
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -18,10 +24,14 @@ jobs:
           node-version: '26'
           registry-url: 'https://registry.npmjs.org'
 
+      - name: Ensure npm supports trusted publishing (11.5.1+)
+        run: npm install -g npm@latest
+
       - name: Install dependencies
         run: npm ci
 
+      - name: Run tests
+        run: npm test
+
       - name: Publish to NPM
-        run: npm publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public
