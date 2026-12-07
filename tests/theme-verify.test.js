@@ -312,8 +312,17 @@ describe('verifyTheme', () => {
         expect(messages(findings, 'themeJson')).toEqual([expect.stringMatching(/^error: invalid JSON: /)]);
     });
 
-    it('reports a theme.json that holds no object', () => {
-        write(dir, 'theme.json', '42');
+    it.each(['42', 'null', '[]', '"theme"'])('reports a theme.json that holds %s instead of an object', (json) => {
+        write(dir, 'theme.json', json);
+
+        const { theme, findings } = verifyTheme(dir);
+
+        expect(theme).toBeNull();
+        expect(messages(findings, 'themeJson')).toEqual(['error: must hold a JSON object with the theme settings']);
+    });
+
+    it('reports every empty field of an empty theme.json object', () => {
+        write(dir, 'theme.json', '{}');
 
         const { findings } = verifyTheme(dir);
 
@@ -324,6 +333,16 @@ describe('verifyTheme', () => {
             'warning: "uuid" is empty',
             'error: "settings" must be a list',
         ]);
+        expect(messages(findings, 'templates')).toContain('error: theme.json declares no home template');
+    });
+
+    it('does not crash when "templates" is not a list', () => {
+        const theme = JSON.parse(fs.readFileSync(path.join(dir, 'theme.json'), 'utf8'));
+        theme.templates = 'index';
+        write(dir, 'theme.json', JSON.stringify(theme));
+
+        const { findings } = verifyTheme(dir);
+
         expect(messages(findings, 'templates')).toContain('error: theme.json declares no home template');
     });
 

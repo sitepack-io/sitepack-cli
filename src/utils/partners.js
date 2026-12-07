@@ -2,7 +2,7 @@ import axios from 'axios';
 import inquirer from 'inquirer';
 import open from 'open';
 import chalk from 'chalk';
-import { getBaseUrl, getToken, saveSelectedPartner, getSelectedPartner, callApi } from './auth.js';
+import { getBaseUrl, getPortalUrl, getToken, saveSelectedPartner, getSelectedPartner, callApi } from './auth.js';
 
 export async function getPartners() {
     const baseUrl = await getBaseUrl();
@@ -36,7 +36,6 @@ export async function ensurePartnerSelected() {
 }
 
 export async function selectPartner() {
-    const baseUrl = await getBaseUrl();
     const partners = await getPartners();
 
     const choices = [
@@ -61,16 +60,19 @@ export async function selectPartner() {
     ]);
 
     if (partnerUuid === 'CREATE_NEW') {
-        const registerUrl = `${baseUrl}/partners/register`;
+        // Organizations are created in the admin portal, not on the API host.
+        const registerUrl = `${await getPortalUrl()}/partners/register`;
         console.log(`\nOpening your browser to create a new organization: ${registerUrl}`);
         await open(registerUrl);
         console.log('Once you have created the organization, please run this command again.');
         process.exit(0);
+        return null;
     }
 
     await saveSelectedPartner(partnerUuid);
     const selectedPartner = partners.find(p => p.uuid === partnerUuid);
-    console.log(chalk.green(`Organization selected: ${selectedPartner.company_name || selectedPartner.name}`));
+    const label = selectedPartner?.company_name || selectedPartner?.name || partnerUuid;
+    console.log(chalk.green(`Organization selected: ${label}`));
 
     return partnerUuid;
 }

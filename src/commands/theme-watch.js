@@ -59,7 +59,7 @@ export default function(program) {
             const partnerUuid = await getSelectedPartner();
 
             if (!partnerUuid) {
-                console.log(chalk.red('Error: No partner organization selected. Use "sitepack partner:select" to select one.'));
+                console.log(chalk.red('Error: No partner organization selected. Use "sitepack partner:change-organisation" to select one.'));
                 return;
             }
 
